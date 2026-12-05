@@ -43,30 +43,37 @@ using namespace facebook::react;
         _props = defaultProps;
 
         _view = [[RNLiveStreamViewImpl alloc] init];
-        
-        _view.onConnectionSuccess = [self](NSDictionary *dictionary) {
-            if (_eventEmitter) {
+
+        // 이벤트 블록은 self 를 약하게 잡는다. 예전처럼 [self] 람다로 강하게 잡으면 self → _view → 블록 → self 로 돌아 이 뷰가 해제되지 않고,
+        // RNLiveStreamViewImpl 의 deinit(송출 닫기 · 카메라 · 마이크 떼기)도 돌지 않는다.
+        __weak RNLiveStreamView *weakSelf = self;
+        _view.onConnectionSuccess = ^(NSDictionary *dictionary) {
+            RNLiveStreamView *strongSelf = weakSelf;
+            if (strongSelf && strongSelf->_eventEmitter) {
                 ApiVideoLiveStreamViewEventEmitter::OnConnectionSuccess data = {};
-                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(_eventEmitter)->onConnectionSuccess(data);
+                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(strongSelf->_eventEmitter)->onConnectionSuccess(data);
             }
         };
-        _view.onConnectionFailed = [self](NSDictionary *dictionary) {
-            if (_eventEmitter) {
+        _view.onConnectionFailed = ^(NSDictionary *dictionary) {
+            RNLiveStreamView *strongSelf = weakSelf;
+            if (strongSelf && strongSelf->_eventEmitter) {
                 ApiVideoLiveStreamViewEventEmitter::OnConnectionFailed data = {
                     .code = std::string([[dictionary valueForKey:@"code"] UTF8String]),
                 };
-                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(_eventEmitter)->onConnectionFailed(data);
+                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(strongSelf->_eventEmitter)->onConnectionFailed(data);
             }
         };
-        _view.onDisconnect = [self](NSDictionary *dictionary) {
-            if (_eventEmitter) {
+        _view.onDisconnect = ^(NSDictionary *dictionary) {
+            RNLiveStreamView *strongSelf = weakSelf;
+            if (strongSelf && strongSelf->_eventEmitter) {
                 ApiVideoLiveStreamViewEventEmitter::OnDisconnect data = {};
-                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(_eventEmitter)->onDisconnect(data);
+                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(strongSelf->_eventEmitter)->onDisconnect(data);
             }
         };
-        
-        _view.onStartStreaming = [self](NSDictionary *dictionary) {
-            if (_eventEmitter) {
+
+        _view.onStartStreaming = ^(NSDictionary *dictionary) {
+            RNLiveStreamView *strongSelf = weakSelf;
+            if (strongSelf && strongSelf->_eventEmitter) {
                 NSString *error = [dictionary valueForKey:@"error"];
                 std::string stdError;
                 if (error != nil) {
@@ -77,13 +84,24 @@ using namespace facebook::react;
                     .result = static_cast<bool>([[dictionary valueForKey:@"result"] boolValue]),
                     .error = stdError,
                 };
-                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(_eventEmitter)->onStartStreaming(data);
+                std::static_pointer_cast<const ApiVideoLiveStreamViewEventEmitter>(strongSelf->_eventEmitter)->onStartStreaming(data);
             }
         };
-        
+
         self.contentView = _view;
    }
    return self;
+}
+
+// MARK: Recycling
+
+// 송출 뷰는 재활용 풀(RCTComponentViewRegistry)에 넣지 않는다. 풀에 넣으면 언마운트 뒤에도 RTMP 송출과 카메라 · 마이크 캡처가 그대로 돈다 —
+// Fabric 은 이 뷰만 떼어 풀에 넣고 안의 RNLiveStreamViewImpl(contentView)은 붙은 채라, 그 removeFromSuperview(미리보기 멈춤)가 불리지 않는다.
+// 그래서 송출 화면을 떠나도 카메라 표시등이 켜진 채 남았다. 재활용하지 않으면 언마운트 때 해제되고 RNLiveStreamViewImpl 의 deinit 이 송출을
+// 닫고 카메라 · 마이크를 뗀다. 다음 송출 화면은 새 뷰라 SDK 를 새로 만든다(오디오 세션도 다시 켠다).
++ (BOOL)shouldBeRecycled
+{
+    return NO;
 }
 
 // MARK: Props
