@@ -36,7 +36,11 @@ extension AVCaptureDevice.Position {
 
 @objc(RNLiveStreamViewImpl)
 public class RNLiveStreamViewImpl: UIView {
-    private var liveStream: ApiVideoLiveStream!
+    /// 만들지 못했으면 nil 이다. ApiVideoLiveStream init 은 오디오 세션을 .playAndRecord 로 바꿔 켜는데, 다른 재생 · 통화가 세션을 쥐고 있으면
+    /// 그 켜기가 던진다. 예전에는 여기서 fatalError 로 앱을 끝냈다 — 이제는 미리보기 없는 뷰로 두고 송출 시작을 실패로 돌려준다.
+    private var liveStream: ApiVideoLiveStream?
+    /// liveStream 을 만들지 못한 까닭 — 송출 시작 실패(onStartStreaming)의 error 로 돌려준다
+    private var liveStreamError: String?
     private var isStreaming: Bool = false
 
     private lazy var zoomGesture: UIPinchGestureRecognizer = .init(target: self, action: #selector(zoom(sender:)))
@@ -46,10 +50,13 @@ public class RNLiveStreamViewImpl: UIView {
         super.init(frame: frame)
 
         do {
-            liveStream = try ApiVideoLiveStream(preview: self, initialAudioConfig: nil, initialVideoConfig: nil, initialCamera: nil)
+            let liveStream = try ApiVideoLiveStream(preview: self, initialAudioConfig: nil, initialVideoConfig: nil, initialCamera: nil)
             liveStream.delegate = self
+            self.liveStream = liveStream
         } catch {
-            fatalError("build(): Can't create a live stream instance")
+            let message = "Can't create a live stream instance: \(error.localizedDescription)"
+            liveStreamError = message
+            print("[RNLiveStreamView] \(message)")
         }
 
         addGestureRecognizer(zoomGesture)
@@ -60,58 +67,42 @@ public class RNLiveStreamViewImpl: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private var videoBitrate: Int {
-        get {
-            return liveStream.videoBitrate
-        }
-        set {
-            liveStream.videoBitrate = newValue
-        }
-    }
-
-    private var audioConfig: AudioConfig {
-        get {
-            liveStream.audioConfig
-        }
-        set {
-            liveStream.audioConfig = newValue
-        }
-    }
-
-    private var videoConfig: VideoConfig {
-        get {
-            liveStream.videoConfig
-        }
-        set {
-            liveStream.videoConfig = newValue
-        }
+    /// 송출 뷰가 해제되면 송출을 닫고 카메라 · 마이크를 뗀다 — SDK 는 해제될 때 캡처를 멈추지 않는다(ApiVideoLiveStream.deinit 은 알림 구독만
+    /// 푼다). RNLiveStreamView 가 재활용 풀에 들어가지 않으므로(shouldBeRecycled) 송출 화면을 떠날 때 여기가 돈다. delegate 는 weak 라 해제 중인
+    /// 이 뷰로 끊김 알림이 오지 않는다.
+    deinit {
+        liveStream?.stopStreaming()
+        liveStream?.stopPreview()
     }
 
     @objc public var audio: NSDictionary = [:] {
         didSet {
-            audioConfig = AudioConfig(bitrate: audio["bitrate"] as! Int)
+            liveStream?.audioConfig = AudioConfig(bitrate: audio["bitrate"] as! Int)
         }
     }
 
     @objc public var video: NSDictionary = [:] {
         didSet {
             if isStreaming {
-                videoBitrate = video["bitrate"] as! Int
+                liveStream?.videoBitrate = video["bitrate"] as! Int
             } else {
                 let resolution = video["resolution"] as! Dictionary<String, Int>
-                videoConfig = VideoConfig(bitrate: video["bitrate"] as! Int,
-                                          resolution: CGSize(width: resolution["width"]!, height: resolution["height"]!),
-                                          fps: video["fps"] as! Float64,
-                                          gopDuration: video["gopDuration"] as! Float64)
+                liveStream?.videoConfig = VideoConfig(bitrate: video["bitrate"] as! Int,
+                                                      resolution: CGSize(width: resolution["width"]!, height: resolution["height"]!),
+                                                      fps: video["fps"] as! Float64,
+                                                      gopDuration: video["gopDuration"] as! Float64)
             }
         }
     }
 
     @objc public var camera: String {
         get {
-            return liveStream.cameraPosition.toCameraPositionName()
+            return liveStream?.cameraPosition.toCameraPositionName() ?? "unspecified"
         }
         set {
+            guard let liveStream = liveStream else {
+                return
+            }
             let value = newValue.toCaptureDevicePosition()
             if value == liveStream.cameraPosition {
                 return
@@ -122,9 +113,12 @@ public class RNLiveStreamViewImpl: UIView {
 
     @objc public var isMuted: Bool {
         get {
-            return liveStream.isMuted
+            return liveStream?.isMuted ?? false
         }
         set {
+            guard let liveStream = liveStream else {
+                return
+            }
             if newValue == liveStream.isMuted {
                 return
             }
@@ -134,10 +128,10 @@ public class RNLiveStreamViewImpl: UIView {
 
     @objc public var zoomRatio: Float {
         get {
-            return Float(liveStream.zoomRatio)
+            return Float(liveStream?.zoomRatio ?? 1)
         }
         set {
-            liveStream.zoomRatio = CGFloat(newValue)
+            liveStream?.zoomRatio = CGFloat(newValue)
         }
     }
 
@@ -151,6 +145,14 @@ public class RNLiveStreamViewImpl: UIView {
     }
 
     @objc public func startStreaming(requestId: Int, streamKey: String, url: String?) {
+        guard let liveStream = liveStream else {
+            onStartStreaming([
+                "requestId": requestId,
+                "result": false,
+                "error": liveStreamError ?? "Live stream is not available",
+            ])
+            return
+        }
         do {
            if let url = url {
                try liveStream.startStreaming(streamKey: streamKey, url: url)
@@ -179,15 +181,18 @@ public class RNLiveStreamViewImpl: UIView {
 
     @objc public func stopStreaming() {
         isStreaming = false
-        liveStream.stopStreaming()
+        liveStream?.stopStreaming()
     }
 
     @objc public func setZoomRatio(zoomRatio: CGFloat) {
-        liveStream.zoomRatio = zoomRatio
+        liveStream?.zoomRatio = zoomRatio
     }
 
     @objc
     private func zoom(sender: UIPinchGestureRecognizer) {
+        guard let liveStream = liveStream else {
+            return
+        }
         if sender.state == .changed {
             liveStream.zoomRatio = liveStream.zoomRatio + (sender.scale - 1) * pinchZoomMultiplier
             sender.scale = 1
@@ -204,7 +209,7 @@ public class RNLiveStreamViewImpl: UIView {
     
     @objc override public func removeFromSuperview() {
         super.removeFromSuperview()
-        liveStream.stopPreview()
+        liveStream?.stopPreview()
     }
 }
 
